@@ -1,0 +1,47 @@
+# Local Docker implementation of the pipeline.
+#
+#   docker compose run --rm pipeline      # run flow.R in the container (development profile)
+#   docker compose up -d reports          # browse rendered reports at http://127.0.0.1:8080
+#   docker compose down
+#
+# Copy .env.example to .env to override settings. No cloud credentials are used locally:
+# CFD_STORAGE_CONTAINER_URL is intentionally unset, so nothing is uploaded.
+name: caseload-forecast
+
+services:
+  pipeline:
+    build: .
+    image: caseload-forecast:local
+    init: true
+    environment:
+      R_CONFIG_ACTIVE: ${R_CONFIG_ACTIVE:-development}
+      CFD_EXPECTED_ENVIRONMENT: ${CFD_EXPECTED_ENVIRONMENT:-}
+      CFD_RUN_ID: ${CFD_RUN_ID:-}
+    volumes:
+      - pipeline-data:/app/data-private
+      - ./out:/app/out
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    profiles: [batch]
+
+  reports:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    volumes:
+      - ./out/reports:/usr/share/nginx/html:ro
+      - ./deploy/docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+volumes:
+  pipeline-data:

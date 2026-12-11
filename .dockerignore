@@ -1,0 +1,22 @@
+# Keep the build context small and free of local data, secrets, and caches.
+.git
+.github
+.vscode
+.Rproj.user
+.Rhistory
+.RData
+renv/library
+renv/staging
+data-private
+out
+_site
+_frontend-*/_site
+_frontend-*/edited_content
+**/*_cache
+**/*_files
+**/*.html
+**/.quarto
+*.log
+.env
+.env.*
+!.env.example

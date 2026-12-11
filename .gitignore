@@ -153,3 +153,8 @@ caseload-forecast-demo.code-workspace
 .copilot-persona
 
 dev/*
+
+# Local Docker outputs and env overrides
+/out/
+.env
+
