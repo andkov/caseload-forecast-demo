@@ -70,8 +70,10 @@ if [[ -n "${CFD_STORAGE_CONTAINER_URL:-}" ]]; then
   export AZCOPY_LOG_LOCATION=/tmp/azcopy AZCOPY_JOB_PLAN_LOCATION=/tmp/azcopy
   # Immutable per-run copy first, then refresh "latest" (blob versioning keeps prior versions).
   azcopy copy "$out_dir/*" "$CFD_STORAGE_CONTAINER_URL/runs/$CFD_RUN_ID/" \
-    --recursive --log-level=WARNING --output-level=essential
+    --recursive --log-level=WARNING --output-level=essential \
+    || { log error publish_failed ",\"target\":\"runs\""; exit 3; }
   azcopy copy "$out_dir/*" "$CFD_STORAGE_CONTAINER_URL/latest/" \
-    --recursive --overwrite=true --log-level=WARNING --output-level=essential
+    --recursive --overwrite=true --log-level=WARNING --output-level=essential \
+    || { log error publish_failed ",\"target\":\"latest\""; exit 3; }
   log info outputs_published ",\"destination\":\"runs/$CFD_RUN_ID\""
 fi

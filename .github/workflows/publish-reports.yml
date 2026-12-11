@@ -1,0 +1,81 @@
+name: publish-reports
+
+# Promotes the latest successful pipeline outputs from Blob Storage to the
+# Entra-protected Static Web App. Gate with required reviewers on the environment.
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [development, staging, production]
+        required: true
+      run_id:
+        description: Publish a specific run (runs/<run_id>/) instead of latest/ (use for rollback)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-reports-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Download reports (Entra auth, no account keys)
+        env:
+          ACCOUNT: ${{ vars.STORAGE_ACCOUNT }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          if [[ -n "$RUN_ID" && ! "$RUN_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Invalid run_id" >&2; exit 1
+          fi
+          prefix="latest"; [[ -n "$RUN_ID" ]] && prefix="runs/$RUN_ID"
+          mkdir -p download site
+          az storage blob download-batch --auth-mode login --account-name "$ACCOUNT" \
+            -s pipeline-output -d download --pattern "${prefix}/reports/*"
+          cp download/"${prefix}"/reports/*.html site/
+          test -f site/report-1.html
+
+      - name: Add Static Web App config (tenant-restricted sign-in)
+        env:
+          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+        run: |
+          [[ "$TENANT_ID" =~ ^[0-9a-fA-F-]{36}$ ]] || { echo "AZURE_TENANT_ID must be a GUID" >&2; exit 1; }
+          sed "s/__TENANT_ID__/${TENANT_ID}/" deploy/azure/swa/staticwebapp.config.json > site/staticwebapp.config.json
+
+      - name: Get deployment token (not stored as a repository secret)
+        id: token
+        env:
+          SWA: ${{ vars.STATIC_WEB_APP_NAME }}
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+        run: |
+          token=$(az staticwebapp secrets list -n "$SWA" -g "$RG" --query properties.apiKey -o tsv)
+          echo "::add-mask::$token"
+          echo "value=$token" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy to Static Web App
+        uses: Azure/static-web-apps-deploy@4d27395796ac319302594769cfe812bd207490b1 # v1
+        with:
+          azure_static_web_apps_api_token: ${{ steps.token.outputs.value }}
+          action: upload
+          app_location: site
+          skip_app_build: true
+          skip_api_build: true

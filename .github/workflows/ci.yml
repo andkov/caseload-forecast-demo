@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Shell lint (entrypoint)
+        run: shellcheck deploy/docker/entrypoint.sh
+
+      - name: Bicep build + lint
+        run: |
+          az bicep install
+          az bicep build --file deploy/azure/main.bicep --stdout > /dev/null
+          az bicep lint --file deploy/azure/main.bicep
+          for p in deploy/azure/*.bicepparam; do az bicep build-params --file "$p" --stdout > /dev/null; done
+
+      - name: Validate Static Web App config
+        run: python3 -m json.tool deploy/azure/swa/staticwebapp.config.json > /dev/null
+
+      - name: Guard against committed secrets in config profiles
+        run: |
+          if grep -nEi '(password|secret|accountkey|sharedaccesssignature|sig=)' config.yml .env.example deploy/azure/*.bicepparam \
+              | grep -vE ':[0-9]+:[[:space:]]*(#|//)'; then
+            echo "Possible secret in committed configuration" >&2; exit 1
+          fi
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: caseload-forecast:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Unit tests inside the image
+        run: docker run --rm --entrypoint Rscript caseload-forecast:ci scripts/tests/run-tests.R
+
+      - name: Entrypoint refuses to start without an explicit profile
+        run: |
+          set +e
+          docker run --rm caseload-forecast:ci
+          rc=$?
+          test "$rc" -eq 2 || { echo "expected exit 2, got $rc" >&2; exit 1; }
+
+      - name: Production profile refuses a mismatched environment
+        run: |
+          set +e
+          docker run --rm -e R_CONFIG_ACTIVE=default -e CFD_EXPECTED_ENVIRONMENT=production \
+            caseload-forecast:ci
+          rc=$?
+          test "$rc" -ne 0 || { echo "expected non-zero exit" >&2; exit 1; }
+
+      - name: Vulnerability scan (fail on fixable critical)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: caseload-forecast:ci
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'

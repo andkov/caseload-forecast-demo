@@ -1,0 +1,79 @@
+name: deploy-infra
+
+# Manual only: deployments are billable and need an owner's approval
+# (configure required reviewers on the GitHub environments).
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [development, staging, production]
+        required: true
+      apply:
+        description: Apply changes (false = what-if preview only)
+        type: boolean
+        default: false
+      build_image:
+        description: Build and push the image from this commit (tag = commit SHA)
+        type: boolean
+        default: false
+      image:
+        description: Existing image reference to deploy (ignored when build_image is true)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  id-token: write # OIDC federation with Microsoft Entra ID; no stored Azure secrets
+
+concurrency:
+  group: deploy-infra-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    env:
+      RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+      PARAMS: deploy/azure/main.${{ inputs.environment }}.bicepparam
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: What-if
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          az deployment group what-if -g "$RG" -f deploy/azure/main.bicep -p "$PARAMS" \
+            -p containerImage="$IMAGE"
+
+      - name: Deploy infrastructure
+        if: inputs.apply
+        id: infra
+        env:
+          IMAGE: ${{ inputs.image }}
+        run: |
+          az deployment group create -g "$RG" -n "cfd-${GITHUB_RUN_ID}" -f deploy/azure/main.bicep \
+            -p "$PARAMS" -p containerImage="$IMAGE" --query properties.outputs -o json > outputs.json
+          echo "acr=$(jq -r .acrName.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "login=$(jq -r .acrLoginServer.value outputs.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Build image in ACR and deploy the job with it
+        if: inputs.apply && inputs.build_image
+        env:
+          ACR: ${{ steps.infra.outputs.acr }}
+          LOGIN: ${{ steps.infra.outputs.login }}
+        run: |
+          az acr build --registry "$ACR" --image "caseload-forecast:${GITHUB_SHA}" .
+          az deployment group create -g "$RG" -n "cfd-${GITHUB_RUN_ID}-job" -f deploy/azure/main.bicep \
+            -p "$PARAMS" -p containerImage="${LOGIN}/caseload-forecast:${GITHUB_SHA}" -o none
