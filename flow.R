@@ -61,6 +61,7 @@ if (!setup_ok) {
 #   section, which should be customized for each project.
 
 # ---- load-sources ------------------------------------------------------------
+base::source("./scripts/runtime-helpers.R")
 
 # ---- load-packages -----------------------------------------------------------
 library(magrittr)
@@ -79,9 +80,17 @@ if(requireNamespace("rlang", quietly = TRUE)) {
 #    If the `root.dir` option is properly managed in the Rmd files, no files will be overwritten.
 options(knitr.duplicate.label = "allow")
 
-# Simplified configuration - no config package dependency
-if(file.exists("config.yml") && requireNamespace("config", quietly = TRUE)) {
-  config <- config::get()
+# Non-local runs (R_CONFIG_ACTIVE or CFD_EXPECTED_ENVIRONMENT set) must load a
+# valid profile; only an unconfigured local workstation may use the fallback.
+explicit_profile <- nzchar(Sys.getenv("R_CONFIG_ACTIVE")) || nzchar(Sys.getenv("CFD_EXPECTED_ENVIRONMENT"))
+config_available <- file.exists("config.yml") && requireNamespace("config", quietly = TRUE)
+if (explicit_profile || config_available) {
+  config <- load_runtime_config()
+  run_id <- init_runtime(config)
+  strict_mode <- isTRUE(config$runtime$strict_mode)
+  log_event("info", "flow_configured", strict_mode = strict_mode)
+}
+if(exists("config")) {
   # Ensure path_log_flow exists, provide fallback if not defined in config.yml
   if(is.null(config$path_log_flow)) {
     config$path_log_flow <- paste0("logs/flow-", Sys.Date(), ".log")
@@ -91,10 +100,13 @@ if(file.exists("config.yml") && requireNamespace("config", quietly = TRUE)) {
   cat("Note: Using simplified configuration (config.yml or config package not available)\n")
   config <- list(path_log_flow = paste0("logs/flow-", Sys.Date(), ".log"))
   use_logging <- FALSE
+  strict_mode <- FALSE
+  init_runtime(list(runtime = list(environment = "local", log_format = "text")))
 }
+path_run_status <- config$runtime$path_run_status %||% "./data-private/logs/run-status.json"
 
-# open log
-if( interactive() ) {
+# open log (structured JSON logs stay on stderr for the container log driver)
+if( interactive() || identical(getOption("cfd.log_format"), "json") ) {
   sink_log <- FALSE
 } else if(use_logging) {
   message("Creating flow log file at ", config$path_log_flow)
@@ -240,15 +252,19 @@ run_rmd <- function( minion ) {
 }
 
 run_qmd <- function( minion ) {
+  # Outside strict mode (local default) render problems are reported but
+  # tolerated, preserving the original workstation behavior.
   tryCatch({
     message("\nStarting `", basename(minion), "` at ", Sys.time(), ".")
 
     if (!requireNamespace("quarto", quietly = TRUE)) {
+      if (strict_mode) stop("quarto R package not installed")
       message("quarto package not installed - skipping ", basename(minion))
       return( TRUE )
     }
     quarto_path <- quarto::quarto_path()
     if (is.null(quarto_path) || nchar(quarto_path) == 0) {
+      if (strict_mode) stop("quarto CLI not found")
       message("quarto CLI not found - skipping ", basename(minion))
       return( TRUE )
     }
@@ -261,7 +277,9 @@ run_qmd <- function( minion ) {
     return( TRUE )
 
   }, error = function(e) {
+    if (strict_mode) stop(e)
     message("Error rendering ", basename(minion), ": ", conditionMessage(e))
+    log_event("warn", "render_failed", step = minion, message = conditionMessage(e))
     return( TRUE )
   })
 }
@@ -292,28 +310,27 @@ warn_level_initial <- as.integer(options("warn"))
 # options(warn=0)  # warnings are stored until the top–level function returns
 # options(warn=2)  # treat warnings as errors
 
+flow_started_at <- format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+log_event("info", "run_started", steps = nrow(ds_rail))
+write_run_status(path_run_status, "running", started_at = flow_started_at)
+
+runners <- list(run_r = run_r, run_sql = run_sql, run_rmd = run_rmd,
+                run_qmd = run_qmd, run_python = run_python)
+flow_result <- NULL
 elapsed_duration <- system.time({
-  if(requireNamespace("purrr", quietly = TRUE) && requireNamespace("rlang", quietly = TRUE)) {
-    # Use purrr if available
-    purrr::map2_lgl(
-      ds_rail$fx,
-      ds_rail$path,
-      function(fn, args) rlang::exec(fn, !!!args)
-    )
-  } else {
-    # Use base R alternative
-    results <- logical(nrow(ds_rail))
-    for(i in seq_len(nrow(ds_rail))) {
-      fn_name <- ds_rail$fx[i]
-      path <- ds_rail$path[i]
-      
-      # Execute the function by name
-      fn <- get(fn_name)
-      results[i] <- fn(path)
+  flow_result <- tryCatch(
+    run_rail(ds_rail, runners),
+    error = function(e) {
+      list(status = "failed", steps = attr(e, "steps") %||% list(),
+           error = conditionMessage(e))
     }
-    results
-  }
+  )
 })
+write_run_status(path_run_status, flow_result$status, steps = flow_result$steps,
+                 error = flow_result$error, started_at = flow_started_at)
+log_event(if (flow_result$status == "succeeded") "info" else "error",
+          paste0("run_", flow_result$status),
+          seconds = round(elapsed_duration[["elapsed"]], 1))
 
 message("Completed flow of `", basename(base::getwd()), "` at ", Sys.time(), "")
 elapsed_duration
@@ -327,6 +344,14 @@ if( sink_log ) {
     message("Closing flow log file at ", gsub("/", "\\\\", config$path_log_flow))
   } else {
     message("Closing flow log file")
+  }
+}
+
+if (!identical(flow_result$status, "succeeded")) {
+  if (interactive()) {
+    stop("Flow failed: ", flow_result$error)
+  } else {
+    quit(save = "no", status = 1)
   }
 }
 

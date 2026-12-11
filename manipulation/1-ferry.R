@@ -35,12 +35,17 @@ requireNamespace("DBI")
 requireNamespace("RSQLite")
 requireNamespace("odbc")
 requireNamespace("dbplyr")
+base::source("./scripts/runtime-helpers.R")
 
 script_start <- Sys.time()
 
 # ---- declare-globals ---------------------------------------------------------
+config <- load_runtime_config()
+if (is.null(getOption("cfd.run_id"))) init_runtime(config) # standalone execution
+strict_mode <- isTRUE(config$runtime$strict_mode)
+
 # Source configurations
-url_source <- "https://open.alberta.ca/dataset/e1ec585f-3f52-40f2-a022-5a38ea3397e5/resource/4f97a3ae-1b3a-48e9-a96f-f65c58526e07/download/is-aggregated-data-april-2005-sep-2025.csv"
+url_source <- config$ferry$source_url
 csv_path <- "./data-public/raw/is-aggregated-data-april-2005-sep-2025.csv"
 sqlite_source <- "./data-public/raw/open-data-is-sep-2025.sqlite"
 sqlite_table <- "open_data_is_sep_2025"
@@ -60,10 +65,23 @@ if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
 
 # ---- load-from-url -----------------------------------------------------------
 cat("\n=== LOADING FROM URL ===\n")
-ds_url <- read_csv(url_source, skip = 1, show_col_types = FALSE, name_repair = "minimal") %>%
-  janitor::clean_names() %>%
-  select(ref_date, geography, measure_type, measure, value)
-cat("✓ URL:", nrow(ds_url), "rows,", ncol(ds_url), "cols\n")
+if (isTRUE(config$ferry$offline)) {
+  log_event("warn", "ferry_offline_mode", note = "URL skipped; using committed CSV snapshot")
+  ds_url <- NULL
+} else {
+  path_url_download <- file.path(output_dir, "source-download.csv")
+  fetch_with_retry(
+    url             = url_source,
+    dest            = path_url_download,
+    timeout_seconds = config$ferry$http_timeout_seconds,
+    max_attempts    = config$ferry$http_max_attempts,
+    backoff_seconds = config$ferry$http_backoff_seconds
+  )
+  ds_url <- read_csv(path_url_download, skip = 1, show_col_types = FALSE, name_repair = "minimal") %>%
+    janitor::clean_names() %>%
+    select(ref_date, geography, measure_type, measure, value)
+  cat("✓ URL:", nrow(ds_url), "rows,", ncol(ds_url), "cols\n")
+}
 
 # ---- load-from-csv -----------------------------------------------------------
 cat("\n=== LOADING FROM CSV ===\n")
@@ -99,16 +117,27 @@ sources <- list(
   SQLite = ds_sqlite
   # SQLServer = ds_sqlserver
 )
+sources <- Filter(Negate(is.null), sources)
 
 # Check dimensions
 dims <- sapply(sources, function(x) paste(nrow(x), "×", ncol(x)))
 cat("\nDimensions:\n")
 print(dims)
 
+# "fail" (default) preserves the original all-sources-identical contract.
+# "warn" treats the live URL as canonical: the committed snapshots naturally lag
+# behind monthly upstream releases, so drift is logged rather than fatal.
+snapshot_check <- config$ferry$snapshot_check %||% "fail"
+if (!snapshot_check %in% c("fail", "warn")) stop("ferry$snapshot_check must be 'fail' or 'warn'")
+report_drift <- function(msg) {
+  if (snapshot_check == "fail") stop(msg)
+  log_event("warn", "ferry_snapshot_drift", detail = msg)
+}
+
 if (length(unique(dims)) == 1) {
   cat("✓ All sources have identical dimensions\n")
 } else {
-  stop("✗ Dimension mismatch detected")
+  report_drift("✗ Dimension mismatch detected")
 }
 
 # Check column names
@@ -119,9 +148,10 @@ if (length(unique(col_check)) == 1) {
   stop("✗ Column name mismatch detected")
 }
 
-# Check row-by-row identity (URL vs others)
-identical_csv <- all.equal(ds_url, ds_csv, check.attributes = FALSE)
-identical_sqlite <- all.equal(ds_url, ds_sqlite, check.attributes = FALSE)
+# Check row-by-row identity (canonical vs others)
+ds_canonical <- if (is.null(ds_url)) ds_csv else ds_url
+identical_csv <- all.equal(ds_canonical, ds_csv, check.attributes = FALSE)
+identical_sqlite <- all.equal(ds_canonical, ds_sqlite, check.attributes = FALSE)
 # identical_sqlserver <- all.equal(ds_url, ds_sqlserver, check.attributes = FALSE)
 
 if (isTRUE(identical_csv) && isTRUE(identical_sqlite)) {
@@ -132,6 +162,7 @@ if (isTRUE(identical_csv) && isTRUE(identical_sqlite)) {
   if (!isTRUE(identical_csv)) cat("  - URL vs CSV:", identical_csv, "\n")
   if (!isTRUE(identical_sqlite)) cat("  - URL vs SQLite:", identical_sqlite, "\n")
   # if (!isTRUE(identical_sqlserver)) cat("  - URL vs SQL Server:", identical_sqlserver, "\n")
+  if (strict_mode) report_drift("Ferry sources disagree with the canonical source")
 }
 
 # ==============================================================================
@@ -141,8 +172,8 @@ if (isTRUE(identical_csv) && isTRUE(identical_sqlite)) {
 # ---- save-to-output ----------------------------------------------------------
 cat("\n=== WRITING TO OUTPUT ===\n")
 
-# Use URL source as canonical (could use any since they're identical)
-ds_ferry <- ds_url
+# Use URL source as canonical (CSV snapshot in offline mode)
+ds_ferry <- ds_canonical
 
 # Write to SQLite
 if (file.exists(output_path)) file.remove(output_path)
@@ -167,10 +198,11 @@ cat("\n", strrep("=", 70), "\n")
 cat("✓ FERRY COMPLETE\n")
 cat(strrep("=", 70), "\n\n")
 cat("Sources verified:\n")
-cat("  1. URL        ✓\n")
+cat("  1. URL        ", if (is.null(ds_url)) "skipped (offline)" else "✓", "\n")
 cat("  2. CSV        ✓\n")
 cat("  3. SQLite     ✓\n")
-cat("  4. SQL Server ✓\n\n")
+cat("  4. SQL Server skipped (disabled)\n\n")
+log_event("info", "ferry_completed", rows = row_count, offline = is.null(ds_url))
 cat("Output:", output_path, "\n")
 cat("Records:", row_count, "\n")
 cat("Duration:", round(as.numeric(duration), 1), "seconds\n")

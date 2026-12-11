@@ -44,3 +44,47 @@ default:
 
   # Flow execution logging (organized by year/month for easy archiving)
   path_log_flow: !expr strftime(Sys.time(), "data-private/logs/%Y/%Y-%m/flow-%Y-%m-%d--%H-%M-%S.log")
+
+  # Runtime profile. Select with the R_CONFIG_ACTIVE environment variable:
+  #   unset / "default" -> local workstation (this block)
+  #   "development", "staging", "production" -> profiles below (inherit from default)
+  # Never put secrets in this file; cloud credentials come from managed identity.
+  runtime:
+    environment: "local"
+    strict_mode: false             # TRUE: any failed lane/report fails the run (non-zero exit)
+    debug: false
+    log_format: "text"             # "text" (human) or "json" (structured, one event per line)
+    path_run_status: "./data-private/logs/run-status.json"
+  ferry:
+    source_url: "https://open.alberta.ca/dataset/e1ec585f-3f52-40f2-a022-5a38ea3397e5/resource/4f97a3ae-1b3a-48e9-a96f-f65c58526e07/download/is-aggregated-data-april-2005-sep-2025.csv"
+    offline: false                 # TRUE: skip the URL and use the committed CSV snapshot only
+    http_timeout_seconds: 60
+    http_max_attempts: 3           # total attempts, transient errors only (408/429/5xx, network)
+    http_backoff_seconds: 2        # exponential: 2, 4, 8 ...
+    snapshot_check: "fail"         # "fail": URL/CSV/SQLite must be identical (original behavior)
+                                   # "warn": URL is canonical; snapshot drift is logged only
+
+development:
+  runtime:
+    environment: "development"
+    strict_mode: true
+    log_format: "json"
+  ferry:
+    snapshot_check: "warn"
+
+staging:
+  runtime:
+    environment: "staging"
+    strict_mode: true
+    log_format: "json"
+  ferry:
+    snapshot_check: "warn"
+
+production:
+  runtime:
+    environment: "production"
+    strict_mode: true
+    debug: false
+    log_format: "json"
+  ferry:
+    snapshot_check: "warn"
