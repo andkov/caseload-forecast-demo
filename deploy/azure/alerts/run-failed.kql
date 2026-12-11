@@ -1,0 +1,9 @@
+// Run-failed alert: one row per failure event from flow.R (step_failed) or the container
+// entrypoint (container_run_failed, publish_failed). The fuzzy union keeps the query valid
+// before ContainerAppConsoleLogs_CL exists (the table is created by the first run).
+union isfuzzy=true
+    (datatable(TimeGenerated: datetime, Log_s: string)[]),
+    (ContainerAppConsoleLogs_CL | project TimeGenerated, Log_s)
+| where Log_s contains '"event":"step_failed"'
+    or Log_s contains '"event":"container_run_failed"'
+    or Log_s contains '"event":"publish_failed"'

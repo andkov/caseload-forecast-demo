@@ -10,11 +10,11 @@ The simplest design that fits a monthly batch job with authenticated report view
 
 | Component | Azure service | Why |
 |-----------|---------------|-----|
-| Pipeline run | Container Apps **scheduled job** (Consumption) | Runs to completion on a cron schedule and bills only while running. No always-on compute [1]. |
+| Pipeline run | Container Apps **scheduled job** (Consumption) | Runs to completion on a monthly schedule and bills only while running. No always-on compute [1]. |
 | Image | Azure Container Registry (Basic, admin user disabled) | Pulled by the job's managed identity [2]. |
 | Run outputs | Storage account, private container `pipeline-output` | `runs/<run_id>/` is immutable history and `latest/` is the current run. Versioning and soft delete are on, and shared keys are disabled. |
 | Report viewing | Static Web Apps **Standard** with custom Microsoft Entra ID provider | Sign-in is restricted to your tenant. The preconfigured provider admits any Microsoft account [3], [4]. |
-| Logs and alerts | Log Analytics + scheduled query alert + action group | The pipeline's structured JSON logs are queryable, and failures raise an alert. |
+| Logs and alerts | Log Analytics + scheduled query alerts + action group | The pipeline's structured JSON logs are queryable. Failed runs, and scheduled runs that never succeed, raise alerts. |
 | CI/CD | GitHub Actions with OIDC federation | No long-lived Azure credentials in GitHub [5]. |
 
 Alternatives that were deliberately not chosen:
@@ -136,12 +136,21 @@ ContainerAppConsoleLogs_CL
 | project TimeGenerated, Log_s
 ```
 
-- **Run failed:** fires on `step_failed`, `container_run_failed`, or `publish_failed` (severity 1 in production).
-- **Not covered (gap):** a run that never starts, for example a broken schedule or an image pull failure before the entrypoint runs. Log search alerts can look back at most two days [7], so "no success in 35 days" cannot be expressed directly. Options:
-  - Add an alert on Container Apps job execution metrics [8].
-  - Add a daily check for a fresh `run-status.json` in Blob.
+- **Run failed:** fires on `step_failed`, `container_run_failed`, or `publish_failed` (severity 1 in production). Query: `alerts/run-failed.kql`.
+- **Run missed:** fires when no `outputs_published` event has been logged since the scheduled start by the deadline. The deadline is `(replicaRetryLimit + 1) × replicaTimeoutSeconds + missedRunGraceMinutes` after the start, which is 3 hours with the defaults. Query: `alerts/run-missed.kql`. This covers failure modes that log no failure event:
+  - the schedule never triggers;
+  - the image pull fails or the container never starts;
+  - `replicaTimeout` kills the replica;
+  - every retry fails.
 
-  This is an owner decision.
+  How it works within Azure Monitor limits:
+  - Log search alerts can look back at most two days and run at most once a day [7], so "no success in 35 days" cannot be expressed directly.
+  - Instead, the query computes the expected start from the schedule parameters and is checked every 6 hours. It returns a row only during a 9-hour window after the deadline.
+  - With the parameter caps (timeout ≤ 6 h, retries ≤ 3, grace ≤ 6 h), the whole check fits inside the two-day lookback.
+  - A 12-hour mute stops the possible second evaluation from re-notifying [7].
+  - The schedule is set by `scheduleDayOfMonth` (1–28), `scheduleHourUtc` and `scheduleMinuteUtc`, rather than a free-form cron expression, so the alert always knows when a run is due.
+- Both queries union with an empty table, so they stay valid before the first run creates `ContainerAppConsoleLogs_CL`. This also lets the missed-run alert fire if the job has never run.
+- `deploy/azure/alerts/tests` (run in CI) parses and binds both queries with Microsoft's `Kusto.Language`, with and without the table. It then runs scenarios with KustoLoco, a third-party in-process KQL engine. It covers deadline, window, month-boundary and evaluation-phase cases. KustoLoco cannot execute a fuzzy union over a missing table, so that case relies on the binder check and on documented `isfuzzy` semantics [11]. It is not Azure Monitor, so confirm the first real alert after deploying, for example by pausing the schedule in a development environment.
 
 Logs never include tokens, credentials, or query strings. `redact()` strips URL query strings, and no profile contains secrets. The data itself is public, aggregated, and contains no personal information.
 
@@ -167,7 +176,7 @@ Logs never include tokens, credentials, or query strings. `redact()` strips URL 
 | Consumption jobs, about 1 run per month | Minimal compute charge; may fall within the free grant | No SLA difference for batch; retries are bounded |
 | ACR Basic | Lowest tier | No geo-replication or private link |
 | Storage LRS (dev/staging), ZRS (prod) | ZRS costs slightly more | Survives a zone outage |
-| SWA Standard | Fixed monthly fee per app | Required for custom Entra auth and has an SLA [9] |
+| SWA Standard | Fixed monthly fee per app | Required for custom Entra auth and has an SLA [8] |
 | Log Analytics 30–90 days | Pay per GB ingested; volume is tiny | Longer retention helps audit |
 | No VNet or private endpoints | Avoids extra cost | Storage is still reachable publicly over Entra-authenticated HTTPS. Add private networking if policy requires it (needs a workload-profiles VNet environment). |
 
@@ -179,13 +188,13 @@ A **Web Application Firewall** (a network control) is different from the **Azure
 - Every route requires tenant sign-in.
 - The data is already public.
 
-If the reports become anonymous or public-facing, put the Static Web App behind **Azure Front Door Premium with WAF**. This adds cost, and the SWA must then accept traffic only from Front Door [10].
+If the reports become anonymous or public-facing, put the Static Web App behind **Azure Front Door Premium with WAF**. This adds cost, and the SWA must then accept traffic only from Front Door [9].
 
 ## Well-Architected Mapping
 
 | Pillar | What this repo now does | What remains |
 |--------|-------------------------|--------------|
-| Reliability | Timeouts, bounded retries, strict failure exit codes, publish-after-success, blob versioning and soft delete, immutable image tags | Missed-run detection, restore drill |
+| Reliability | Timeouts, bounded retries, strict failure exit codes, publish-after-success, blob versioning and soft delete, immutable image tags, failed-run and missed-run alerts | Verify alerts fire in Azure, restore drill |
 | Security | Managed identities, no secrets, shared keys disabled, TLS 1.2, private container, tenant-restricted SWA, OIDC CI, SHA-pinned actions, non-root container, image scan | Group-based access, Defender for Cloud plans, private networking if mandated |
 | Cost Optimization | Scale-to-zero jobs, Basic ACR, lifecycle expiry, short log retention outside prod | Budget alert (owner sets the amount) |
 | Operational Excellence | IaC with per-environment parameters, what-if before apply, CI checks, structured logs with run ID, documented rollback | `renv.lock` for package-level reproducibility |
@@ -203,6 +212,7 @@ If an interactive app is added later, revisit this section.
 ## Known Gaps and Risks
 
 - Docker image, Bicep, and workflows were validated statically (build, lint, actionlint) but **not executed in Azure**. The Docker image has not been built locally.
+- The alert queries are checked by Microsoft's KQL parser and simulated with KustoLoco, a third-party engine. No alert has been fired or notified in Azure.
 - The Quarto version in the image (1.11.9) is newer than the version used to develop the reports (1.3). Confirm the rendered HTML matches.
 - Two Container Apps behaviours are assumed, not verified:
   - AzCopy's `AZCOPY_AUTO_LOGIN_TYPE=MSI` on the Container Apps identity endpoint (documented for VMs [6]).
@@ -232,7 +242,7 @@ If an interactive app is added later, revisit this section.
 5. Use GitHub Actions to connect to Azure (OpenID Connect) — <https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect>
 6. Authorize access to blobs with AzCopy and a managed identity — <https://learn.microsoft.com/azure/storage/common/storage-use-azcopy-authorize-managed-identity>
 7. Create or edit a log search alert rule — <https://learn.microsoft.com/azure/azure-monitor/alerts/alerts-create-log-alert-rule>
-8. Monitor Azure Container Apps metrics — <https://learn.microsoft.com/azure/container-apps/metrics>
-9. Azure Static Web Apps hosting plans — <https://learn.microsoft.com/azure/static-web-apps/plans>
-10. Configure Azure Front Door for Static Web Apps — <https://learn.microsoft.com/azure/static-web-apps/front-door-manual>
-11. Azure Well-Architected Framework — <https://learn.microsoft.com/azure/well-architected/>
+8. Azure Static Web Apps hosting plans — <https://learn.microsoft.com/azure/static-web-apps/plans>
+9. Configure Azure Front Door for Static Web Apps — <https://learn.microsoft.com/azure/static-web-apps/front-door-manual>
+10. Azure Well-Architected Framework — <https://learn.microsoft.com/azure/well-architected/>
+11. union operator (`isfuzzy`) — <https://learn.microsoft.com/kusto/query/union-operator>

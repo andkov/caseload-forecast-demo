@@ -1,0 +1,22 @@
+// Missed-run alert: returns one row when a scheduled run was due but no successful
+// publish was logged. Placeholders are filled by main.bicep via format():
+//   {0} minutes from start of month to the scheduled start (UTC)
+//   {1} minutes from scheduled start to the deadline (all retries + grace)
+//   {2} minutes after the deadline during which the alert may fire
+// The fuzzy union keeps the query valid before the job has ever written a log line,
+// which is exactly the "never ran" case this alert exists for.
+let nowUtc = now();
+let scheduleOffset = {0}m;
+let deadlineOffset = {1}m;
+let alertWindow = {2}m;
+let thisMonthStart = startofmonth(nowUtc) + scheduleOffset;
+let expectedStart = iff(thisMonthStart <= nowUtc, thisMonthStart, startofmonth(nowUtc, -1) + scheduleOffset);
+let deadline = expectedStart + deadlineOffset;
+union isfuzzy=true
+    (datatable(TimeGenerated: datetime, Log_s: string)[]),
+    (ContainerAppConsoleLogs_CL | project TimeGenerated, Log_s)
+| where TimeGenerated >= expectedStart
+| where Log_s contains '"event":"outputs_published"'
+| summarize successes = count()
+| where nowUtc >= deadline and nowUtc < deadline + alertWindow and successes == 0
+| project expectedStart, deadline, successes

@@ -34,6 +34,13 @@ jobs:
       - name: Validate Static Web App config
         run: python3 -m json.tool deploy/azure/swa/staticwebapp.config.json > /dev/null
 
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Alert query tests (KQL parse + scenario execution)
+        run: dotnet run --project deploy/azure/alerts/tests -- deploy/azure/alerts
+
       - name: Guard against committed secrets in config profiles
         run: |
           if grep -nEi '(password|secret|accountkey|sharedaccesssignature|sig=)' config.yml .env.example deploy/azure/*.bicepparam \

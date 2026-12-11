@@ -22,12 +22,32 @@ param namePrefix string = 'cfd'
 @description('Full image reference, e.g. <acr>.azurecr.io/caseload-forecast:<git-sha>. Leave empty on first deployment (before the image exists) to skip the job.')
 param containerImage string = ''
 
-@description('Cron expression (UTC) for the scheduled job. Default: 06:00 UTC on the 5th of each month.')
-param cronExpression string = '0 6 5 * *'
+// The schedule is monthly by design; explicit fields (instead of free-form cron) let the
+// missed-run alert compute when each run is due.
+@description('Day of month (UTC) the job runs. Capped at 28 so every month has a run.')
+@minValue(1)
+@maxValue(28)
+param scheduleDayOfMonth int = 5
 
-@description('Maximum seconds a single run may take before it is stopped.')
+@description('Hour (UTC) the job runs.')
+@minValue(0)
+@maxValue(23)
+param scheduleHourUtc int = 6
+
+@description('Minute (UTC) the job runs.')
+@minValue(0)
+@maxValue(59)
+param scheduleMinuteUtc int = 0
+
+@description('Maximum seconds a single run may take before it is stopped. Capped at 6 h so the missed-run alert deadline stays inside the 2-day log alert lookback.')
 @minValue(600)
+@maxValue(21600)
 param replicaTimeoutSeconds int = 3600
+
+@description('Slack (minutes) after the latest possible run completion (all retries timing out) before a missing success is alerted.')
+@minValue(15)
+@maxValue(360)
+param missedRunGraceMinutes int = 60
 
 @description('Retries for a failed run. Retries are safe: outputs are only published after success.')
 @minValue(0)
@@ -87,6 +107,15 @@ var allTags = union(tags, {
 })
 var outputContainerName = 'pipeline-output'
 var deployJob = !empty(containerImage)
+var cronExpression = '${scheduleMinuteUtc} ${scheduleHourUtc} ${scheduleDayOfMonth} * *'
+
+// Missed-run alert timing (minutes). Evaluated every 6 h; the firing window is 9 h so one
+// evaluation always lands in it even with scheduling jitter, and muteActionsDuration
+// suppresses a duplicate notification. Worst case deadline + window = 24 h + 6 h + 9 h = 39 h,
+// inside the 48 h maximum lookback of log search alerts.
+var scheduleOffsetMinutes = ((scheduleDayOfMonth - 1) * 1440) + (scheduleHourUtc * 60) + scheduleMinuteUtc
+var missedRunDeadlineMinutes = ((replicaRetryLimit + 1) * replicaTimeoutSeconds / 60) + missedRunGraceMinutes
+var missedRunAlertWindowMinutes = 540
 
 // Built-in role definition IDs (https://learn.microsoft.com/azure/role-based-access-control/built-in-roles)
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
@@ -322,7 +351,7 @@ resource runFailedAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-previ
     criteria: {
       allOf: [
         {
-          query: 'ContainerAppConsoleLogs_CL | where Log_s has_any ("\\"event\\":\\"step_failed\\"", "\\"event\\":\\"container_run_failed\\"", "\\"event\\":\\"publish_failed\\"")'
+          query: loadTextContent('alerts/run-failed.kql')
           timeAggregation: 'Count'
           operator: 'GreaterThan'
           threshold: 0
@@ -334,6 +363,43 @@ resource runFailedAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-previ
       ]
     }
     autoMitigate: false
+    actions: {
+      actionGroups: empty(alertEmailAddresses) ? [] : [ actionGroup.id ]
+    }
+  }
+}
+
+// Fires when no successful publish (outputs_published) is logged after a run was due:
+// schedule never triggered, image pull failed, replica killed by replicaTimeout, or all
+// retries failed. Failure events are not required, so it also catches silent non-runs.
+resource missedRunAlert 'Microsoft.Insights/scheduledQueryRules@2023-03-15-preview' = if (deployJob) {
+  name: 'alert-${baseName}-run-missed'
+  location: location
+  tags: allTags
+  properties: {
+    displayName: 'Caseload forecast pipeline produced no successful run (${environmentName})'
+    description: 'No outputs_published event since the scheduled start (day ${scheduleDayOfMonth}, ${scheduleHourUtc}:${padLeft(string(scheduleMinuteUtc), 2, '0')} UTC) by the deadline. Check the job execution history and ContainerAppSystemLogs_CL.'
+    severity: environmentName == 'production' ? 1 : 3
+    enabled: true
+    scopes: [ logs.id ]
+    evaluationFrequency: 'PT6H'
+    windowSize: 'P2D'
+    criteria: {
+      allOf: [
+        {
+          query: format(loadTextContent('alerts/run-missed.kql'), scheduleOffsetMinutes, missedRunDeadlineMinutes, missedRunAlertWindowMinutes)
+          timeAggregation: 'Count'
+          operator: 'GreaterThan'
+          threshold: 0
+          failingPeriods: {
+            numberOfEvaluationPeriods: 1
+            minFailingPeriodsToAlert: 1
+          }
+        }
+      ]
+    }
+    autoMitigate: false
+    muteActionsDuration: 'PT12H'
     actions: {
       actionGroups: empty(alertEmailAddresses) ? [] : [ actionGroup.id ]
     }
