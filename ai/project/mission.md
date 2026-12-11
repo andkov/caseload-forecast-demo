@@ -37,6 +37,7 @@ This repo is the **cloud-agnostic on-prem core** — a self-contained forecastin
 
 Provider-specific adaptations live in separate fork repositories derived from this cloud-agnostic core. The workspace also includes `azure-aml-demo` as a read-only reference — a prototypical Azure ML project providing Azure-specific examples. This repo remains provider-neutral so that the same pipeline patterns can be adapted to any cloud ML platform.
 
+> **Note:** By owner request, Azure batch-hosting assets (container image, Bicep under `deploy/azure/`, GitHub Actions) were added to this repo. The pipeline code stays provider-neutral; Azure specifics are confined to `deploy/` and `.github/workflows/`. Whether to keep them here or move them to the Azure fork is an open decision.
 ## Stakeholders
 
 - **Lead Analyst**: Primary user; builds pipeline, learns cloud ML platforms, documents learnings

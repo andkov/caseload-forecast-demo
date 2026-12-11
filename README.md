@@ -130,6 +130,8 @@ This repository is the **cloud-agnostic on-premises core**. It establishes a ful
 
 All six pipeline stages execute end-to-end on a local workstation. Reproduction requires only R, Quarto, and `Rscript flow.R`. Outputs are static HTML reports suitable for manual distribution or SharePoint hosting.
 
+> **Note:** A container image (`Dockerfile`, `docker-compose.yml`) and Azure deployment assets (scheduled Container Apps Job, Bicep, GitHub Actions) now live in this repo. See [`deploy/azure/README.md`](deploy/azure/README.md) for local Docker usage, environment profiles, deployment, rollback, and open owner decisions. These assets have not yet been deployed.
+
 ### Phase 2 — Cloud ML Platforms (Planned)
 
 | Capability | Azure ML (primary) | Snowflake ML (secondary) |
